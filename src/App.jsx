@@ -56,7 +56,9 @@ function cleanReplacements(reps, startersArr, subsArr) {
 // The generated social graphic (report_image) is deliberately NOT stored or loaded: it's ~2MB per
 // week, can be regenerated at any time from the saved text/photo/highlights, and storing it made
 // every save and every app load heavier as the season went on. So it's left out of what we read.
-const MATCH_NOTE_COLUMNS = 'week_num,result,scorers,notes,opponent,venue,match_time,match_date,match_type,show_parents,report_text,report_photo,report_highlights,scorers_list,assists,assists_list'
+// report_photo is the heavy column (a few hundred KB of base64 per week), so the startup read leaves it out
+// and the photos are fetched one week at a time after the app has opened (see fetchPhoto in App).
+const MATCH_NOTE_COLUMNS = 'week_num,result,scorers,notes,opponent,venue,match_time,match_date,match_type,show_parents,report_text,report_highlights,scorers_list,assists,assists_list'
 
 // Converts a match_notes database row into the shape the app uses in memory.
 function matchNoteFromRow(r) {
@@ -2934,12 +2936,20 @@ function MatchDayNotes({ weekNum, setWeekNum, currentWeek, matchNotes, onSave, s
   const [matchFormation, setMatchFormation] = useState('')
   const prevFormWeekRef = useRef(null)
   const formLoadedOnceRef = useRef(false)
+  const photoTouchedRef = useRef(false)
+  // The week's photo can arrive after the form was filled (photos load in the background): slot it in, unless the
+  // person has already added or removed a photo themselves on this week.
+  useEffect(()=>{
+    const stored = matchNotes[weekNum]?.report_photo
+    if (stored && !photoTouchedRef.current) setForm(f => f.report_photo ? f : { ...f, report_photo: stored })
+  },[weekNum, matchNotes])
   useEffect(()=>{
     const weekChanged = prevFormWeekRef.current !== weekNum
     const isFirstDataLoad = !formLoadedOnceRef.current && Object.keys(matchNotes).length > 0
     if (weekChanged || isFirstDataLoad) {
       setForm({result:'',scorers:'',scorers_list:[],assists:'',assists_list:[],notes:'',opponent:'',venue:'',match_time:'',match_date:'',match_type:'League',show_parents:false,...(matchNotes[weekNum]||{})})
       setSaved(false)
+      photoTouchedRef.current = false
       prevFormWeekRef.current = weekNum
       if (Object.keys(matchNotes).length > 0) formLoadedOnceRef.current = true
     }
@@ -2993,7 +3003,7 @@ function MatchDayNotes({ weekNum, setWeekNum, currentWeek, matchNotes, onSave, s
     }).join('\n')
     return `Clydach Juniors -- Team Sheet${form.opponent?' vs '+form.opponent:''}\n\nStarting XI:\n${startersList.map(p=>`${p.squad_num?'#'+p.squad_num+' ':''}${p.name} (${startingPositions[p.id]||p.preferred||'?'})`).join('\n')}\n\nSubs:\n${subsText}\n\n- Coaching Team\n🔗 ${SITE_URL}`
   }
-  const set = (k,v) => { setForm(f=>({...f,[k]:v})); setSaved(false) }
+  const set = (k,v) => { if (k==='report_photo') photoTouchedRef.current = true; setForm(f=>({...f,[k]:v})); setSaved(false) }
   const save = async () => { await onSave(weekNum, form); setSaved(true); setTimeout(()=>setSaved(false),2000) }
   const ic = "w-full border border-gray-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none"
   const fn = e=>e.target.style.borderColor=N.bg, fb = e=>e.target.style.borderColor='#d1d5db'
@@ -5128,7 +5138,8 @@ function ParentView({ sessionStatus, matchNotes, drills, homeSession, seasonStar
 export default function App() {
   const [role,setRole]=useState(null)
   const [view,setView]=useState('drills')
-  const [drills,setDrills]=useState([])
+  // Start with the built-in drills already in the code, so the library works straight away even if the database is slow
+  const [drills,setDrills]=useState(SEED_DRILLS)
   const [homeSession,setHomeSession]=useState({drill_ids:[],message:''})
   const [seasonStart,setSeasonStart]=useState('')
   const [preSeasonStart,setPreSeasonStart]=useState('')
@@ -5160,21 +5171,47 @@ export default function App() {
   const [shareTarget,setShareTarget]=useState(null)
   const [loading,setLoading]=useState(true)
   const [dbError,setDbError]=useState(false)
+  const [slowLoad,setSlowLoad]=useState(false)
+  const photosLoadedRef=useRef({})   // weeks whose report_photo has been read from the database (or written by us)
+  const fetchPhotoRef=useRef(()=>{})
+  fetchPhotoRef.current=async(wk)=>{
+    try{
+      const{data,error}=await supabase.from('match_notes').select('report_photo').eq('week_num',wk).limit(1)
+      if(error||!data) return
+      photosLoadedRef.current[wk]=true
+      const ph=data[0]?.report_photo||null
+      setMatchNotes(prev=>prev[wk]?{...prev,[wk]:{...prev[wk],report_photo:ph}}:prev)
+    }catch(e){console.error('photo fetch failed for week',wk,e)}
+  }
   const [showUrlModal,setShowUrlModal]=useState(false)
 
   useEffect(()=>{
     async function load(){
-      try{const{data,error}=await supabase.from('drills').select('*').order('id');if(error)throw error;const{error:syncError}=await supabase.from('drills').upsert(SEED_DRILLS,{onConflict:'id'});if(syncError)console.error('drill sync failed:',syncError);const custom=(data||[]).filter(d=>!SEED_DRILLS.find(s=>s.id===d.id));setDrills([...SEED_DRILLS,...custom])}catch(e){console.error(e);setDbError(true);setDrills(SEED_DRILLS)}
-      try{const{data:hs}=await supabase.from('home_session').select('*').eq('id',1).single();if(hs)setHomeSession({drill_ids:hs.drill_ids||[],message:hs.message||''})}catch(e){}
-      try{const{data:ss}=await supabase.from('season_settings').select('*').eq('id',1).single();if(ss){if(ss.season_start)setSeasonStart(ss.season_start);if(ss.pre_season_start)setPreSeasonStart(ss.pre_season_start);if(ss.group_count)setGroupCount(ss.group_count);if(ss.team_count)setTeamCount(ss.team_count);if(ss.pref_team_format)setPreferredTeamFormat(ss.pref_team_format);if(ss.pref_formation)setPreferredFormation(ss.pref_formation);if(ss.age_group)setAgeGroup(ss.age_group);if(ss.season_comment)setSeasonComment(ss.season_comment);setSessionStatus({status:ss.session_status||'on',location:ss.session_location||'',time:ss.session_time||'',show_parents:ss.show_status_to_parents||false})}}catch(e){}
-      try{const{data:sq}=await supabase.from('squad').select('*').order('name');if(sq){setSquad(sq);const ga={};const ta={};sq.forEach(p=>{if(p.group_assignments){Object.entries(p.group_assignments).forEach(([scheme,num])=>{if(scheme.startsWith('ability-')){ga[`${scheme}-${p.id}`]=num}else if(scheme.startsWith('team-')){ta[`${scheme}-${p.id}`]=num}})}});setGroupAssignments(ga);setTeamAssignments(ta)}}catch(e){}
-      try{let{data:mn,error:mnErr}=await supabase.from('match_notes').select(MATCH_NOTE_COLUMNS);if(mnErr){console.error('match_notes column read failed, falling back:',mnErr);({data:mn}=await supabase.from('match_notes').select('*'))};if(mn){const o={};mn.forEach(r=>{o[r.week_num]=matchNoteFromRow(r)});setMatchNotes(o)}}catch(e){}
-      try{const{data:pn}=await supabase.from('player_notes').select('*');if(pn){const o={};pn.forEach(r=>{o[r.player_id]=r.note||''});setPlayerNotes(o)}}catch(e){}
-      try{const{data:at}=await supabase.from('attendance').select('*');if(at){const o={};at.forEach(r=>{o[r.week_num+'-'+r.player_name]=r.present});setAttendance(o)}}catch(e){}
-      try{const{data:pp}=await supabase.from('player_progress').select('*');if(pp){const o={};pp.forEach(r=>{o[r.player_id+'-'+r.drill_id]=r.level});setProgressData(o)}}catch(e){}
-      try{const{data:ms}=await supabase.from('match_squad').select('*');if(ms){const o={};ms.forEach(r=>{o[r.week_num]={starters:r.starters||[],subs:r.subs||[],minutes:r.minutes||{},positions:r.positions||{},subReplacements:r.sub_replacements||{}}});setMatchSquad(o)}}catch(e){}
-      try{const{data:sk}=await supabase.from('player_skills').select('*');if(sk){const o={};sk.forEach(r=>{o[r.player_id+'-'+r.skill]=r.level});setSkillsData(o)}}catch(e){}
+      // Start every request at once rather than one after another, so the app opens in about the time of the
+      // slowest single request. And never let one slow or stalled request hold the whole app on the spinner:
+      // open after at most 8 seconds. Anything still outstanding keeps loading in the background and fills in
+      // when it arrives (a small banner says so meanwhile).
+      const steps = []
+      steps.push((async()=>{try{const{data,error}=await supabase.from('drills').select('*').order('id');if(error)throw error;const rowById={};(data||[]).forEach(r=>{rowById[r.id]=r});const custom=(data||[]).filter(d=>!SEED_DRILLS.find(s=>s.id===d.id));setDrills([...SEED_DRILLS,...custom]);const toSync=SEED_DRILLS.filter(s=>{const row=rowById[s.id];return !row||Object.keys(s).some(k=>JSON.stringify(s[k])!==JSON.stringify(row[k]))});if(toSync.length>0){Promise.resolve(supabase.from('drills').upsert(toSync,{onConflict:'id'})).then(({error:syncError})=>{if(syncError)console.error('drill sync failed:',syncError)}).catch(e=>console.error('drill sync failed:',e))}}catch(e){console.error(e);setDbError(true);setDrills(SEED_DRILLS)}})())
+      steps.push((async()=>{try{const{data:hs}=await supabase.from('home_session').select('*').eq('id',1).single();if(hs)setHomeSession({drill_ids:hs.drill_ids||[],message:hs.message||''})}catch(e){}})())
+      steps.push((async()=>{try{const{data:ss}=await supabase.from('season_settings').select('*').eq('id',1).single();if(ss){if(ss.season_start)setSeasonStart(ss.season_start);if(ss.pre_season_start)setPreSeasonStart(ss.pre_season_start);if(ss.group_count)setGroupCount(ss.group_count);if(ss.team_count)setTeamCount(ss.team_count);if(ss.pref_team_format)setPreferredTeamFormat(ss.pref_team_format);if(ss.pref_formation)setPreferredFormation(ss.pref_formation);if(ss.age_group)setAgeGroup(ss.age_group);if(ss.season_comment)setSeasonComment(ss.season_comment);setSessionStatus({status:ss.session_status||'on',location:ss.session_location||'',time:ss.session_time||'',show_parents:ss.show_status_to_parents||false})}}catch(e){}})())
+      steps.push((async()=>{try{const{data:sq}=await supabase.from('squad').select('*').order('name');if(sq){setSquad(sq);const ga={};const ta={};sq.forEach(p=>{if(p.group_assignments){Object.entries(p.group_assignments).forEach(([scheme,num])=>{if(scheme.startsWith('ability-')){ga[`${scheme}-${p.id}`]=num}else if(scheme.startsWith('team-')){ta[`${scheme}-${p.id}`]=num}})}});setGroupAssignments(ga);setTeamAssignments(ta)}}catch(e){}})())
+      steps.push((async()=>{try{let{data:mn,error:mnErr}=await supabase.from('match_notes').select(MATCH_NOTE_COLUMNS);if(mnErr){console.error('match_notes column read failed, falling back:',mnErr);({data:mn}=await supabase.from('match_notes').select('*'))};if(mn){const o={};mn.forEach(r=>{o[r.week_num]=matchNoteFromRow(r)});setMatchNotes(o)}}catch(e){}})())
+      steps.push((async()=>{try{const{data:pn}=await supabase.from('player_notes').select('*');if(pn){const o={};pn.forEach(r=>{o[r.player_id]=r.note||''});setPlayerNotes(o)}}catch(e){}})())
+      steps.push((async()=>{try{const{data:at}=await supabase.from('attendance').select('*');if(at){const o={};at.forEach(r=>{o[r.week_num+'-'+r.player_name]=r.present});setAttendance(o)}}catch(e){}})())
+      steps.push((async()=>{try{const{data:pp}=await supabase.from('player_progress').select('*');if(pp){const o={};pp.forEach(r=>{o[r.player_id+'-'+r.drill_id]=r.level});setProgressData(o)}}catch(e){}})())
+      steps.push((async()=>{try{const{data:ms}=await supabase.from('match_squad').select('*');if(ms){const o={};ms.forEach(r=>{o[r.week_num]={starters:r.starters||[],subs:r.subs||[],minutes:r.minutes||{},positions:r.positions||{},subReplacements:r.sub_replacements||{}}});setMatchSquad(o)}}catch(e){}})())
+      steps.push((async()=>{try{const{data:sk}=await supabase.from('player_skills').select('*');if(sk){const o={};sk.forEach(r=>{o[r.player_id+'-'+r.skill]=r.level});setSkillsData(o)}}catch(e){}})())
+      let allDone = false
+      const finished = Promise.all(steps).then(()=>{ allDone = true; setSlowLoad(false) })
+      await Promise.race([ finished, new Promise(r=>setTimeout(r, 8000)) ])
+      if(!allDone) setSlowLoad(true)
       setLoading(false)
+      // Photos come in behind the scenes, one week at a time, so they never hold up opening the app.
+      try{
+        const{data:wkRows}=await supabase.from('match_notes').select('week_num').order('week_num',{ascending:false})
+        for(const r of (wkRows||[])){ if(!photosLoadedRef.current[r.week_num]) await fetchPhotoRef.current(r.week_num) }
+      }catch(e){console.error('background photo load failed:',e)}
     }
     load()
   },[])
@@ -5242,7 +5279,7 @@ export default function App() {
           try{
             let{data:rows,error}=await supabase.from('match_notes').select(MATCH_NOTE_COLUMNS).eq('week_num',wk).limit(1)
             if(error)({data:rows,error}=await supabase.from('match_notes').select('*').eq('week_num',wk).limit(1))
-            if(!error&&rows&&rows[0]) setMatchNotes(prev=>({...prev,[wk]:matchNoteFromRow(rows[0])}))
+            if(!error&&rows&&rows[0]){ setMatchNotes(prev=>({...prev,[wk]:{...matchNoteFromRow(rows[0]),report_photo:prev[wk]?.report_photo||rows[0].report_photo||null}})); fetchPhotoRef.current(wk) }
           }catch(e){console.error('match_notes refresh failed:',e)}
         }
       })
@@ -5264,7 +5301,13 @@ export default function App() {
   const saveSeasonStart=async(d)=>{setSeasonStart(d);try{await supabase.from('season_settings').upsert({id:1,season_start:d||null})}catch(e){}}
   const savePreSeasonStart=async(d)=>{setPreSeasonStart(d);try{await supabase.from('season_settings').upsert({id:1,pre_season_start:d||null})}catch(e){}}
   const saveSessionStatus=async(s)=>{setSessionStatus(s);try{await supabase.from('season_settings').upsert({id:1,session_status:s.status,session_location:s.location,session_time:s.time,show_status_to_parents:s.show_parents||false})}catch(e){}}
-  const saveMatchNote=async(wk,note)=>{const{report_image:_graphic,...stored}=note;setMatchNotes(p=>({...p,[wk]:stored}));try{const{error}=await supabase.from('match_notes').upsert({week_num:wk,...stored,report_image:null},{onConflict:'week_num'});if(error){console.error('match_notes save failed:',error);alert(`Week ${wk} didn't save to the server (${error.message}). It's only showing on this device for now -- try again, and if a photo is attached, try a smaller one.`)}}catch(e){console.error('match_notes save failed:',e);alert(`Week ${wk} didn't save to the server. It's only showing on this device for now -- please try again.`)}}
+  const saveMatchNote=async(wk,note)=>{const{report_image:_graphic,...stored}=note;
+    // If this week's photo hasn't been fetched yet, the form can't know about it -- so don't send report_photo at all
+    // (leaving the column out of an upsert leaves the stored photo untouched), and keep any photo already in memory.
+    const photoKnown=photosLoadedRef.current[wk]||!!stored.report_photo
+    setMatchNotes(p=>({...p,[wk]:photoKnown?stored:{...stored,report_photo:p[wk]?.report_photo||null}}))
+    const toSend=photoKnown?stored:(()=>{const{report_photo:_p,...rest}=stored;return rest})()
+    try{const{error}=await supabase.from('match_notes').upsert({week_num:wk,...toSend,report_image:null},{onConflict:'week_num'});if(!error&&photoKnown)photosLoadedRef.current[wk]=true;if(error){console.error('match_notes save failed:',error);alert(`Week ${wk} didn't save to the server (${error.message}). It's only showing on this device for now -- try again, and if a photo is attached, try a smaller one.`)}}catch(e){console.error('match_notes save failed:',e);alert(`Week ${wk} didn't save to the server. It's only showing on this device for now -- please try again.`)}}
   const savePlayerNote=async(pid,note)=>{setPlayerNotes(p=>({...p,[pid]:note}));try{await supabase.from('player_notes').upsert({player_id:pid,note},{onConflict:'player_id'})}catch(e){console.error('player_notes save:',e)}}
   const addSquadPlayer=async(name,num)=>{try{const{data}=await supabase.from('squad').insert({name,squad_num:num}).select().single();if(data)setSquad(p=>[...p,data])}catch(e){}}
   const removeSquadPlayer=async(id)=>{setSquad(p=>p.filter(x=>x.id!==id));try{await supabase.from('squad').delete().eq('id',id)}catch(e){}}
@@ -5380,6 +5423,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-gray-50">
       {dbError&&<div className="px-4 py-2 text-center text-xs font-medium" style={{background:'#fef3c7',color:'#92400e'}}>⚠️ Offline mode — add Supabase keys in src/supabase.js</div>}
+      {slowLoad&&<div className="px-4 py-2 text-center text-xs font-medium" style={{background:'#e0f2fe',color:'#075985'}}>⏳ Still loading some data -- the rest will appear when it arrives. Refresh if it doesn't.</div>}
 
       <header className="bg-white border-b border-gray-200 sticky top-0 z-40 shadow-sm">
         <div className="max-w-5xl mx-auto px-4 py-3">
